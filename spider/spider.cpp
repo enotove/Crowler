@@ -285,6 +285,9 @@ void Spider::process(const std::string& url, int depth)
 {
     
     Counter counter(in_flight);
+    if (stop_flag.load()) {
+        return;
+    }
     if (!visited_func(url)) {
         return;
     }
@@ -334,31 +337,33 @@ void Spider::process(const std::string& url, int depth)
             std::lock_guard<std::mutex> lk(visited_m);
             if (visited.size() >= max_visited) {
                 stop_flag.store(true);
-                finish_cv.notify_one();  // ← Будим главный поток!
+                finish_cv.notify_one();  
                 return;
             }
         }
-        if (depth < max_depth && !stop_flag.load()) {
-            auto links = takeLinks(body, url);
-
-            for (auto& lnk : links) {
-                {
-                    if (stop_flag.load()) break;
-                    std::lock_guard<std::mutex> lk(visited_m);
-                    if (visited.find(lnk) != visited.end()) continue;
-                    if (visited.size() >= max_visited) {
-                        stop_flag.store(true);
-                        finish_cv.notify_one(); 
-                        break;
-                    }
-                }
-
-                in_flight.fetch_add(1);
-                boost::asio::post(*pool, [this, lnk, depth]() {
-                    process(lnk, depth + 1);
-                    });
-            }
+        if (stop_flag.load() || depth >= max_depth) {
+            return;
         }
+        auto links = takeLinks(body, url);
+
+        for (auto& lnk : links) {
+            {
+                if (stop_flag.load()) break;
+                std::lock_guard<std::mutex> lk(visited_m);
+                if (visited.find(lnk) != visited.end()) continue;
+                if (visited.size() >= max_visited) {
+                    stop_flag.store(true);
+                    finish_cv.notify_one(); 
+                    break;
+                }
+            }
+
+            in_flight.fetch_add(1);
+            boost::asio::post(*pool, [this, lnk, depth]() {
+                process(lnk, depth + 1);
+                });
+        }
+        
     }
 
     catch (const std::exception& e) {
@@ -380,16 +385,17 @@ void Spider::run() {
     boost::asio::thread_pool local_pool(num_threads);
     pool = std::make_unique<boost::asio::thread_pool>(num_threads);
 
-   
+    in_flight.fetch_add(1);
     boost::asio::post(*pool, [this, start_url]() {
         process(start_url, 0);
         });
 
     {
         std::unique_lock<std::mutex> lk(finish_m);
-        finish_cv.wait(lk, [&] { return in_flight.load() == 0; });
+        finish_cv.wait(lk, [&] { return in_flight.load() == 0 || stop_flag.load(); });
     }
-
+    stop_flag.store(true);
+    pool->stop();
     pool->join();
     std::cout << "Паук закакончил поиск слов" << std::endl;
 
